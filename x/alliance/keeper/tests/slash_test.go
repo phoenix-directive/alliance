@@ -313,6 +313,72 @@ func TestSlashingAfterRedelegation(t *testing.T) {
 	require.False(t, stop)
 }
 
+func TestRedelegationSlashUsesRemainingBalance(t *testing.T) {
+	app, ctx := createTestContext(t)
+	ctx = ctx.WithBlockTime(time.Unix(1, 0).UTC()).WithBlockHeight(1)
+	initialBalance := sdk.NewInt64Coin(AllianceDenom, 100)
+	addrs := test_helpers.AddTestAddrsIncremental(app, ctx, 3, sdk.NewCoins(initialBalance))
+	srcAddr, dstAddr := sdk.ValAddress(addrs[0]), sdk.ValAddress(addrs[1])
+	delegator := addrs[2]
+	pubKeys := test_helpers.CreateTestPubKeys(2)
+	test_helpers.RegisterNewValidator(t, app, ctx, teststaking.NewValidator(t, srcAddr, pubKeys[0]))
+	test_helpers.RegisterNewValidator(t, app, ctx, teststaking.NewValidator(t, dstAddr, pubKeys[1]))
+	completion := ctx.BlockTime().Add(time.Hour)
+	app.AllianceKeeper.InitGenesis(ctx, &types.GenesisState{
+		Params: types.DefaultParams(),
+		Assets: []types.AllianceAsset{
+			types.NewAllianceAsset(AllianceDenom, math.LegacyOneDec(), math.LegacyZeroDec(), math.LegacyOneDec(), math.LegacyZeroDec(), ctx.BlockTime()),
+		},
+		Redelegations: []types.RedelegationState{{
+			CompletionTime: completion,
+			Redelegation: types.Redelegation{
+				DelegatorAddress:    delegator.String(),
+				SrcValidatorAddress: srcAddr.String(),
+				DstValidatorAddress: dstAddr.String(),
+				Balance:             initialBalance,
+			},
+		}},
+	})
+	dst, err := app.AllianceKeeper.GetAllianceValidator(ctx, dstAddr)
+	require.NoError(t, err)
+	_, err = app.AllianceKeeper.Delegate(ctx, delegator, dst, initialBalance)
+	require.NoError(t, err)
+
+	half := math.LegacyNewDecWithPrec(5, 1)
+	steps := []struct {
+		fraction math.LegacyDec
+		balance  int64
+		shares   math.LegacyDec
+	}{
+		{fraction: math.LegacyNewDecWithPrec(1, 3), balance: 100, shares: math.LegacyNewDec(100)},
+		{fraction: half, balance: 50, shares: math.LegacyNewDec(50)},
+		{fraction: half, balance: 25, shares: math.LegacyNewDecWithPrec(375, 1)},
+		{fraction: math.LegacyOneDec(), balance: 0, shares: math.LegacyNewDecWithPrec(28125, 3)},
+		{fraction: half, balance: 0, shares: math.LegacyNewDecWithPrec(28125, 3)},
+	}
+	for i, step := range steps {
+		require.NoError(t, app.AllianceKeeper.SlashValidator(ctx, srcAddr, step.fraction), "slash %d", i+1)
+		var balance sdk.Coin
+		app.AllianceKeeper.IterateRedelegations(ctx, func(redelegation types.Redelegation, _ time.Time) bool {
+			balance = redelegation.Balance
+			return true
+		})
+		require.Equal(t, sdk.NewInt64Coin(AllianceDenom, step.balance), balance, "balance after slash %d", i+1)
+		delegation, found := app.AllianceKeeper.GetDelegation(ctx, delegator, dstAddr, AllianceDenom)
+		require.True(t, found)
+		require.Equal(t, step.shares, delegation.Shares, "delegation shares after slash %d", i+1)
+		updatedDst, err := app.AllianceKeeper.GetAllianceValidator(ctx, dstAddr)
+		require.NoError(t, err)
+		require.Equal(t, step.shares, updatedDst.TotalDelegationSharesWithDenom(AllianceDenom), "validator shares after slash %d", i+1)
+	}
+
+	app.AllianceKeeper.CompleteRedelegations(ctx.WithBlockTime(completion.Add(time.Second)))
+	require.False(t, app.AllianceKeeper.HasRedelegation(ctx, delegator, dstAddr, AllianceDenom))
+	index := app.AllianceKeeper.IterateRedelegationsBySrcValidator(ctx, srcAddr)
+	defer index.Close()
+	require.False(t, index.Valid())
+}
+
 func TestSlashingAfterUndelegation(t *testing.T) {
 	app, ctx := createTestContext(t)
 	startTime := time.Now()
