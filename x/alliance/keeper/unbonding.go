@@ -3,6 +3,7 @@ package keeper
 import (
 	"bytes"
 	"context"
+	"strings"
 
 	storetypes "cosmossdk.io/store/types"
 	"github.com/cosmos/cosmos-sdk/runtime"
@@ -12,64 +13,17 @@ import (
 	"github.com/terra-money/alliance/x/alliance/types"
 )
 
-// This method retun all unbonding delegations for a given denom, validator address and delegator address.
-// It is the most optimal way to query that data because it uses the indexes that are already in place
-// for the unbonding queue and ommits unnecessary checks or data parsings.
+// GetUnbondings returns the unbondings for a denomination, delegator, and validator.
 func (k Keeper) GetUnbondings(
 	ctx sdk.Context,
 	denom string,
 	delAddr sdk.AccAddress,
 	valAddr sdk.ValAddress,
-) (unbondingDelegations []types.UnbondingDelegation, err error) {
-	// Get the store
-	store := runtime.KVStoreAdapter(k.storeService.OpenKVStore(ctx))
-	// create the iterator with the correct prefix
-	prefix := types.GetUndelegationsIndexOrderedByValidatorKey(valAddr)
-	// Get the iterator
-	iter := storetypes.KVStorePrefixIterator(store, prefix)
-	defer iter.Close()
-	suffix := types.GetPartialUnbondingKeySuffix(denom, delAddr)
-
-	for ; iter.Valid(); iter.Next() {
-		key := iter.Key()
-		// Skip keys that don't have the desired suffix
-		if !bytes.HasSuffix(key, suffix) {
-			continue
-		}
-
-		prefix := types.GetUndelegationsIndexOrderedByValidatorKey(valAddr)
-		// Skip keys that don't have the desired suffix
-		if !bytes.HasPrefix(key, prefix) {
-			continue
-		}
-
-		completionTime, err := types.GetTimeFromUndelegationKey(key)
-		if err != nil {
-			return nil, err
-		}
-		// Recover the queued undelegation from the store
-		b := store.Get(types.GetUndelegationQueueKey(completionTime, delAddr))
-
-		// Parse the model from the bytes
-		var queue types.QueuedUndelegation
-		err = k.cdc.Unmarshal(b, &queue)
-		if err != nil {
-			return nil, err
-		}
-
-		// Iterate over the entries and append them to the result
-		for _, entry := range queue.Entries {
-			unbondDelegation := types.UnbondingDelegation{
-				ValidatorAddress: entry.ValidatorAddress,
-				CompletionTime:   completionTime,
-				Amount:           entry.Balance.Amount,
-				Denom:            entry.Balance.Denom,
-			}
-			unbondingDelegations = append(unbondingDelegations, unbondDelegation)
-		}
+) ([]types.UnbondingDelegation, error) {
+	if valAddr.Empty() {
+		return nil, nil
 	}
-
-	return unbondingDelegations, err
+	return k.getIndexedUnbondings(ctx, denom, delAddr, types.GetUndelegationsIndexOrderedByValidatorKey(valAddr))
 }
 
 // CompleteUnbondings Go through all queued undelegations and send the tokens to the delAddrs
@@ -140,58 +94,58 @@ func (k Keeper) GetUnbondingsByDelegator(
 	return unbondingDelegations, err
 }
 
-// This method retun all unbonding delegations for a given denom and delegator address,
-// it is less optimal than GetUnbondings because it has do some data parsing and additional
-// checks, plus it returns a larger data set.
+// GetUnbondingsByDenomAndDelegator returns the matching unbondings across all validators.
 func (k Keeper) GetUnbondingsByDenomAndDelegator(
 	ctx context.Context,
 	denom string,
 	delAddr sdk.AccAddress,
-) (unbondingDelegations []types.UnbondingDelegation, err error) {
-	// Get the store
-	store := runtime.KVStoreAdapter(k.storeService.OpenKVStore(ctx))
-	// create the iterator with the correct prefix
-	iter := storetypes.KVStorePrefixIterator(store, types.UndelegationByValidatorIndexKey)
-	defer iter.Close() //nolint:errcheck,nolintlint
-	// Get the suffix key
-	suffix := types.GetPartialUnbondingKeySuffix(denom, delAddr)
+) ([]types.UnbondingDelegation, error) {
+	return k.getIndexedUnbondings(ctx, denom, delAddr, types.UndelegationByValidatorIndexKey)
+}
 
-	// Iterate over the keys
+func (k Keeper) getIndexedUnbondings(ctx context.Context, denom string, delAddr sdk.AccAddress, indexPrefix []byte) ([]types.UnbondingDelegation, error) {
+	store := k.storeService.OpenKVStore(ctx)
+	iter := storetypes.KVStorePrefixIterator(runtime.KVStoreAdapter(store), indexPrefix)
+	defer iter.Close()
+	suffix := types.GetPartialUnbondingKeySuffix(denom, delAddr)
+	delegatorAddress := delAddr.String()
+	var unbondings []types.UnbondingDelegation
 	for ; iter.Valid(); iter.Next() {
 		key := iter.Key()
-		// Continue to the next iteration if the key is shorter than the suffix
-		if len(key) < len(suffix) {
-			continue
-		}
-		// continue to the next iteration if the key doesn't have the desired suffix
 		if !bytes.HasSuffix(key, suffix) {
 			continue
 		}
-		// parse the key and get the unbonding completion time
 		completionTime, err := types.GetTimeFromUndelegationKey(key)
 		if err != nil {
 			return nil, err
 		}
-		// Recover the queued undelegation from the store
-		b := store.Get(types.GetUndelegationQueueKey(completionTime, delAddr))
-
-		// Parse the model from the bytes
-		var queue types.QueuedUndelegation
-		err = k.cdc.Unmarshal(b, &queue)
+		b, err := store.Get(types.GetUndelegationQueueKey(completionTime, delAddr))
 		if err != nil {
 			return nil, err
 		}
 
-		// Iterate over the entries and append them to the result
+		var queue types.QueuedUndelegation
+		if err := k.cdc.Unmarshal(b, &queue); err != nil {
+			return nil, err
+		}
+
+		// Multiple index entries can point to the same queue. Match the full index so
+		// each queued undelegation appears only under its own validator and denomination.
 		for _, entry := range queue.Entries {
-			unbondDelegation := types.UnbondingDelegation{
+			if entry.Balance.Denom != denom || !strings.EqualFold(entry.DelegatorAddress, delegatorAddress) {
+				continue
+			}
+			valAddr, err := sdk.ValAddressFromBech32(entry.ValidatorAddress)
+			if err != nil || !bytes.Equal(key, types.GetUnbondingIndexKey(valAddr, completionTime, denom, delAddr)) {
+				continue
+			}
+			unbondings = append(unbondings, types.UnbondingDelegation{
 				ValidatorAddress: entry.ValidatorAddress,
 				CompletionTime:   completionTime,
 				Amount:           entry.Balance.Amount,
 				Denom:            entry.Balance.Denom,
-			}
-			unbondingDelegations = append(unbondingDelegations, unbondDelegation)
+			})
 		}
 	}
-	return unbondingDelegations, err
+	return unbondings, nil
 }

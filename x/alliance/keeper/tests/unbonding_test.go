@@ -107,3 +107,76 @@ func TestUnbondingMethods(t *testing.T) {
 		unbondings,
 	)
 }
+
+func TestUnbondingQueriesFilterSharedQueue(t *testing.T) {
+	app, ctx := createTestContext(t)
+	addrs := test_helpers.AddTestAddrsIncremental(app, ctx, 4, sdk.NewCoins())
+	delegator, otherDelegator := addrs[0], addrs[1]
+	valAddr, otherValAddr := sdk.ValAddress(addrs[2]), sdk.ValAddress(addrs[3])
+	completion := time.Unix(3600, 0).UTC()
+	newEntry := func(del sdk.AccAddress, val sdk.ValAddress, denom string, amount int64) *types.Undelegation {
+		return &types.Undelegation{
+			DelegatorAddress: del.String(),
+			ValidatorAddress: val.String(),
+			Balance:          sdk.NewInt64Coin(denom, amount),
+		}
+	}
+	first := newEntry(delegator, valAddr, AllianceDenom, 10)
+	second := newEntry(delegator, valAddr, AllianceDenom, 10)
+	otherValidator := newEntry(delegator, otherValAddr, AllianceDenom, 20)
+	otherDenom := newEntry(delegator, valAddr, AllianceDenomTwo, 30)
+	otherAccount := newEntry(otherDelegator, valAddr, AllianceDenom, 40)
+	app.AllianceKeeper.InitGenesis(ctx, &types.GenesisState{
+		Params: types.DefaultParams(),
+		Assets: []types.AllianceAsset{
+			types.NewAllianceAsset(AllianceDenom, math.LegacyOneDec(), math.LegacyZeroDec(), math.LegacyOneDec(), math.LegacyZeroDec(), ctx.BlockTime()),
+			types.NewAllianceAsset(AllianceDenomTwo, math.LegacyOneDec(), math.LegacyZeroDec(), math.LegacyOneDec(), math.LegacyZeroDec(), ctx.BlockTime()),
+		},
+		Undelegations: []types.UndelegationState{
+			{
+				CompletionTime: completion,
+				Undelegation:   types.QueuedUndelegation{Entries: []*types.Undelegation{first, otherValidator, otherDenom, second}},
+			},
+			{
+				CompletionTime: completion,
+				Undelegation:   types.QueuedUndelegation{Entries: []*types.Undelegation{otherAccount}},
+			},
+		},
+	})
+	want := func(entries ...*types.Undelegation) []types.UnbondingDelegation {
+		results := make([]types.UnbondingDelegation, 0, len(entries))
+		for _, entry := range entries {
+			results = append(results, types.UnbondingDelegation{
+				ValidatorAddress: entry.ValidatorAddress,
+				CompletionTime:   completion,
+				Amount:           entry.Balance.Amount,
+				Denom:            entry.Balance.Denom,
+			})
+		}
+		return results
+	}
+
+	t.Run("validator and denomination", func(t *testing.T) {
+		got, err := app.AllianceKeeper.GetUnbondings(ctx, AllianceDenom, delegator, valAddr)
+		require.NoError(t, err)
+		require.Equal(t, want(first, second), got)
+
+		got, err = app.AllianceKeeper.GetUnbondings(ctx, AllianceDenomTwo, delegator, otherValAddr)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+	t.Run("denomination across validators", func(t *testing.T) {
+		got, err := app.AllianceKeeper.GetUnbondingsByDenomAndDelegator(ctx, AllianceDenom, delegator)
+		require.NoError(t, err)
+		require.ElementsMatch(t, want(first, second, otherValidator), got)
+
+		got, err = app.AllianceKeeper.GetUnbondingsByDenomAndDelegator(ctx, AllianceDenom, otherDelegator)
+		require.NoError(t, err)
+		require.Equal(t, want(otherAccount), got)
+	})
+	t.Run("all denominations for delegator", func(t *testing.T) {
+		got, err := app.AllianceKeeper.GetUnbondingsByDelegator(ctx, delegator)
+		require.NoError(t, err)
+		require.ElementsMatch(t, want(first, second, otherValidator, otherDenom), got)
+	})
+}
