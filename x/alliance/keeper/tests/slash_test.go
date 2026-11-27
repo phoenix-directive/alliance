@@ -1,6 +1,7 @@
 package tests_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/terra-money/alliance/x/alliance/types"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	teststaking "github.com/cosmos/cosmos-sdk/x/staking/testutil"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"github.com/stretchr/testify/require"
@@ -458,6 +460,51 @@ func TestSlashingAfterUndelegation(t *testing.T) {
 
 	_, stop := alliance.RunAllInvariants(ctx, app.AllianceKeeper)
 	require.False(t, stop)
+}
+
+func TestSlashUndelegationsMatchesValidatorAndDenomination(t *testing.T) {
+	app, ctx := createTestContext(t)
+	ctx = ctx.WithBlockTime(time.Unix(1, 0).UTC())
+	addrs := test_helpers.AddTestAddrsIncremental(app, ctx, 3, sdk.NewCoins())
+	target, other := sdk.ValAddress(addrs[0]), sdk.ValAddress(addrs[1])
+	pubKeys := test_helpers.CreateTestPubKeys(2)
+	test_helpers.RegisterNewValidator(t, app, ctx, teststaking.NewValidator(t, target, pubKeys[0]))
+	test_helpers.RegisterNewValidator(t, app, ctx, teststaking.NewValidator(t, other, pubKeys[1]))
+	delegator := addrs[2].String()
+	queued := types.QueuedUndelegation{Entries: []*types.Undelegation{
+		{DelegatorAddress: delegator, ValidatorAddress: target.String(), Balance: sdk.NewInt64Coin(AllianceDenom, 100)},
+		{DelegatorAddress: delegator, ValidatorAddress: other.String(), Balance: sdk.NewInt64Coin(AllianceDenom, 120)},
+		{DelegatorAddress: delegator, ValidatorAddress: target.String(), Balance: sdk.NewInt64Coin(AllianceDenomTwo, 60)},
+		{DelegatorAddress: delegator, ValidatorAddress: strings.ToUpper(target.String()), Balance: sdk.NewInt64Coin(AllianceDenom, 80)},
+	}}
+	completion := ctx.BlockTime().Add(time.Hour)
+	app.AllianceKeeper.InitGenesis(ctx, &types.GenesisState{
+		Params: types.DefaultParams(),
+		Undelegations: []types.UndelegationState{
+			{CompletionTime: completion, Undelegation: queued},
+		},
+	})
+	escrow := sdk.NewCoins()
+	for _, entry := range queued.Entries {
+		escrow = escrow.Add(entry.Balance)
+	}
+	require.NoError(t, app.BankKeeper.MintCoins(ctx, types.ModuleName, escrow))
+	feeCollectorAddr := app.AccountKeeper.GetModuleAddress(authtypes.FeeCollectorName)
+	feesBefore := app.BankKeeper.GetAllBalances(ctx, feeCollectorAddr)
+
+	require.NoError(t, app.AllianceKeeper.SlashValidator(ctx, target, math.LegacyNewDecWithPrec(5, 1)))
+
+	iter := app.AllianceKeeper.IterateUndelegationsByCompletionTime(ctx, completion.Add(time.Second))
+	defer iter.Close()
+	require.True(t, iter.Valid())
+	var updated types.QueuedUndelegation
+	require.NoError(t, app.AppCodec().Unmarshal(iter.Value(), &updated))
+	queued.Entries[0].Balance = sdk.NewInt64Coin(AllianceDenom, 50)
+	queued.Entries[2].Balance = sdk.NewInt64Coin(AllianceDenomTwo, 30)
+	queued.Entries[3].Balance = sdk.NewInt64Coin(AllianceDenom, 40)
+	require.Equal(t, queued, updated)
+	require.Equal(t, feesBefore.Add(sdk.NewInt64Coin(AllianceDenom, 90), sdk.NewInt64Coin(AllianceDenomTwo, 30)),
+		app.BankKeeper.GetAllBalances(ctx, feeCollectorAddr))
 }
 
 func TestSlashingIncorrectAmount(t *testing.T) {

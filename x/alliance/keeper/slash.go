@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"cosmossdk.io/math"
 
@@ -128,10 +129,11 @@ func (k Keeper) slashRedelegations(ctx context.Context, valAddr sdk.ValAddress, 
 func (k Keeper) slashUndelegations(ctx context.Context, valAddr sdk.ValAddress, fraction math.LegacyDec) error {
 	store := k.storeService.OpenKVStore(ctx)
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
-	// Slash all immature re-delegations
+	validatorAddress := valAddr.String()
 	undelegationIterator := k.IterateUndelegationsBySrcValidator(ctx, valAddr)
+	defer undelegationIterator.Close()
 	for ; undelegationIterator.Valid(); undelegationIterator.Next() {
-		undelegationKey, completion, err := types.ParseUnbondingIndexKeyToUndelegationKey(undelegationIterator.Key())
+		undelegationKey, completion, denom, err := types.ParseUnbondingIndexKey(undelegationIterator.Key())
 		if err != nil {
 			return err
 		}
@@ -148,6 +150,9 @@ func (k Keeper) slashUndelegations(ctx context.Context, valAddr sdk.ValAddress, 
 
 		// Slash undelegations by sending slashed tokens to fee pool
 		for _, entry := range undelegations.Entries {
+			if entry.Balance.Denom != denom || !strings.EqualFold(entry.ValidatorAddress, validatorAddress) {
+				continue
+			}
 			tokensToSlash := fraction.MulInt(entry.Balance.Amount).TruncateInt()
 			entry.Balance = sdk.NewCoin(entry.Balance.Denom, entry.Balance.Amount.Sub(tokensToSlash))
 			coinToSlash := sdk.NewCoin(entry.Balance.Denom, tokensToSlash)
