@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"cosmossdk.io/math"
 
@@ -21,7 +22,9 @@ func (k Keeper) SlashValidator(ctx context.Context, valAddr sdk.ValAddress, frac
 		return fmt.Errorf("slashed fraction must be greater than 0 and less than or equal to 1: %d", fraction)
 	}
 
-	val, err := k.GetAllianceValidator(ctx, valAddr)
+	// Commit the share and balance updates together.
+	slashCtx, writeSlash := sdk.UnwrapSDKContext(ctx).CacheContext()
+	val, err := k.GetAllianceValidator(slashCtx, valAddr)
 	if err != nil {
 		return err
 	}
@@ -31,29 +34,30 @@ func (k Keeper) SlashValidator(ctx context.Context, valAddr sdk.ValAddress, frac
 		sharesToSlash := share.Amount.Mul(fraction)
 		sharesAfterSlashing := sdk.NewDecCoinFromDec(share.Denom, share.Amount.Sub(sharesToSlash))
 		slashedValidatorShares = slashedValidatorShares.Add(sharesAfterSlashing)
-		asset, found := k.GetAssetByDenom(ctx, share.Denom)
+		asset, found := k.GetAssetByDenom(slashCtx, share.Denom)
 		if !found {
 			return types.ErrUnknownAsset
 		}
 		asset.TotalValidatorShares = asset.TotalValidatorShares.Sub(sharesToSlash)
-		if err = k.SetAsset(ctx, asset); err != nil {
+		if err = k.SetAsset(slashCtx, asset); err != nil {
 			return err
 		}
 	}
 	val.ValidatorShares = slashedValidatorShares
-	if err = k.SetValidator(ctx, val); err != nil {
+	if err = k.SetValidator(slashCtx, val); err != nil {
 		return err
 	}
 
-	err = k.slashRedelegations(ctx, valAddr, fraction)
+	err = k.slashRedelegations(slashCtx, valAddr, fraction)
 	if err != nil {
 		return err
 	}
 
-	err = k.slashUndelegations(ctx, valAddr, fraction)
+	err = k.slashUndelegations(slashCtx, valAddr, fraction)
 	if err != nil {
 		return err
 	}
+	writeSlash()
 	return nil
 }
 
@@ -62,6 +66,7 @@ func (k Keeper) slashRedelegations(ctx context.Context, valAddr sdk.ValAddress, 
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
 	// Slash all immature re-delegations
 	redelegationIterator := k.IterateRedelegationsBySrcValidator(ctx, valAddr)
+	defer redelegationIterator.Close()
 	for ; redelegationIterator.Valid(); redelegationIterator.Next() {
 		redelegationKey, completion, err := types.ParseRedelegationIndexForRedelegationKey(redelegationIterator.Key())
 		if err != nil {
@@ -75,8 +80,15 @@ func (k Keeper) slashRedelegations(ctx context.Context, valAddr sdk.ValAddress, 
 		if err != nil {
 			return err
 		}
+		if b == nil {
+			continue
+		}
 		var redelegation types.Redelegation
 		k.cdc.MustUnmarshal(b, &redelegation)
+		tokensToSlash := fraction.MulInt(redelegation.Balance.Amount).TruncateInt()
+		if tokensToSlash.IsZero() {
+			continue
+		}
 
 		delAddr, err := sdk.AccAddressFromBech32(redelegation.DelegatorAddress)
 		if err != nil {
@@ -107,8 +119,8 @@ func (k Keeper) slashRedelegations(ctx context.Context, valAddr sdk.ValAddress, 
 		}
 
 		// Slash delegation shares
-		tokensToSlash := fraction.MulInt(redelegation.Balance.Amount).TruncateInt()
-		sharesToSlash, err := k.ValidateDelegatedAmount(delegation, sdk.NewCoin(redelegation.Balance.Denom, tokensToSlash), dstVal, asset)
+		slashedCoin := sdk.NewCoin(redelegation.Balance.Denom, tokensToSlash)
+		sharesToSlash, err := k.ValidateDelegatedAmount(delegation, slashedCoin, dstVal, asset)
 		if err != nil {
 			return err
 		}
@@ -121,6 +133,10 @@ func (k Keeper) slashRedelegations(ctx context.Context, valAddr sdk.ValAddress, 
 		if err = k.SetDelegation(ctx, delAddr, dstValAddr, asset.Denom, delegation); err != nil {
 			return err
 		}
+		redelegation.Balance = redelegation.Balance.Sub(slashedCoin)
+		if err = store.Set(redelegationKey, k.cdc.MustMarshal(&redelegation)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -128,10 +144,11 @@ func (k Keeper) slashRedelegations(ctx context.Context, valAddr sdk.ValAddress, 
 func (k Keeper) slashUndelegations(ctx context.Context, valAddr sdk.ValAddress, fraction math.LegacyDec) error {
 	store := k.storeService.OpenKVStore(ctx)
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
-	// Slash all immature re-delegations
+	validatorAddress := valAddr.String()
 	undelegationIterator := k.IterateUndelegationsBySrcValidator(ctx, valAddr)
+	defer undelegationIterator.Close()
 	for ; undelegationIterator.Valid(); undelegationIterator.Next() {
-		undelegationKey, completion, err := types.ParseUnbondingIndexKeyToUndelegationKey(undelegationIterator.Key())
+		undelegationKey, completion, denom, err := types.ParseUnbondingIndexKey(undelegationIterator.Key())
 		if err != nil {
 			return err
 		}
@@ -148,6 +165,9 @@ func (k Keeper) slashUndelegations(ctx context.Context, valAddr sdk.ValAddress, 
 
 		// Slash undelegations by sending slashed tokens to fee pool
 		for _, entry := range undelegations.Entries {
+			if entry.Balance.Denom != denom || !strings.EqualFold(entry.ValidatorAddress, validatorAddress) {
+				continue
+			}
 			tokensToSlash := fraction.MulInt(entry.Balance.Amount).TruncateInt()
 			entry.Balance = sdk.NewCoin(entry.Balance.Denom, entry.Balance.Amount.Sub(tokensToSlash))
 			coinToSlash := sdk.NewCoin(entry.Balance.Denom, tokensToSlash)

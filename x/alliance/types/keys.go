@@ -1,6 +1,7 @@
 package types
 
 import (
+	"strings"
 	"time"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -172,6 +173,12 @@ func GetUndelegationsIndexOrderedByValidatorKey(valAddr sdk.ValAddress) []byte {
 }
 
 func ParseUnbondingIndexKeyToUndelegationKey(key []byte) ([]byte, time.Time, error) {
+	queueKey, completion, _, err := ParseUnbondingIndexKey(key)
+	return queueKey, completion, err
+}
+
+// ParseUnbondingIndexKey returns the shared queue key, completion time, and indexed denomination.
+func ParseUnbondingIndexKey(key []byte) ([]byte, time.Time, string, error) {
 	offset := len(UndelegationByValidatorIndexKey)
 
 	valAddrLen := int(key[offset])
@@ -185,6 +192,7 @@ func ParseUnbondingIndexKeyToUndelegationKey(key []byte) ([]byte, time.Time, err
 
 	denomLen := int(key[offset])
 	offset++
+	denom := strings.TrimSuffix(string(key[offset:offset+denomLen]), "\x00")
 	offset += denomLen
 
 	delAddrLen := int(key[offset])
@@ -193,7 +201,7 @@ func ParseUnbondingIndexKeyToUndelegationKey(key []byte) ([]byte, time.Time, err
 	newKey := append(UndelegationQueueKey, address.MustLengthPrefix(timeBytes)...) //nolint:gocritic // we intend to append this way
 	newKey = append(newKey, address.MustLengthPrefix(delAddrBytes)...)
 	completionTime, err := sdk.ParseTimeBytes(timeBytes)
-	return newKey, completionTime, err
+	return newKey, completionTime, denom, err
 }
 
 func ParseRedelegationQueueKey(key []byte) time.Time {

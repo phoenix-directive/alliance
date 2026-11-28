@@ -29,14 +29,20 @@ func (k Keeper) ClaimValidatorRewards(ctx context.Context, val types.AllianceVal
 		return sdk.NewCoins(), nil
 	}
 
-	coins, err := k.distributionKeeper.WithdrawDelegationRewards(ctx, moduleAddr, valAddr)
-	if err != nil || coins.IsZero() {
-		return nil, err
-	}
-	err = k.AddAssetsToRewardPool(ctx, moduleAddr, val, coins)
+	// Commit the withdrawal and the reward allocation together.
+	rewardCtx, writeRewards := sdk.UnwrapSDKContext(ctx).CacheContext()
+	coins, err := k.distributionKeeper.WithdrawDelegationRewards(rewardCtx, moduleAddr, valAddr)
 	if err != nil {
 		return nil, err
 	}
+	if coins.IsZero() {
+		writeRewards()
+		return nil, nil
+	}
+	if err := k.AddAssetsToRewardPool(rewardCtx, moduleAddr, val, coins); err != nil {
+		return nil, err
+	}
+	writeRewards()
 	return coins, nil
 }
 
@@ -165,10 +171,8 @@ func accumulateRewards(latestRewardHistories types.RewardHistories, rewardHistor
 // AddAssetsToRewardPool increments a reward history array. A reward history stores the average reward per token/reward_weight.
 // To calculate the number of rewards claimable, take reward_history * alliance_token_amount * reward_weight
 func (k Keeper) AddAssetsToRewardPool(ctx context.Context, from sdk.AccAddress, val types.AllianceValidator, coins sdk.Coins) error {
-	rewardHistories := types.NewRewardHistories(val.GlobalRewardHistory)
-	// We need some delegations before we can split rewards. Else rewards belong to no one and do nothing
 	if len(val.TotalDelegatorShares) == 0 {
-		return nil
+		return k.distributionKeeper.FundCommunityPool(ctx, coins, from)
 	}
 	alliances := k.GetAllAssets(ctx)
 
@@ -184,6 +188,11 @@ func (k Keeper) AddAssetsToRewardPool(ctx context.Context, from sdk.AccAddress, 
 		totalStakedRewardWeight = totalStakedRewardWeight.Add(stakedRewardWeight)
 	}
 
+	if totalStakedRewardWeight.IsZero() {
+		return k.distributionKeeper.FundCommunityPool(ctx, coins, from)
+	}
+
+	rewardHistories := types.NewRewardHistories(val.GlobalRewardHistory)
 	for _, asset := range alliances {
 		if shouldSkipRewardsToAsset(ctx, *asset, val) {
 			continue

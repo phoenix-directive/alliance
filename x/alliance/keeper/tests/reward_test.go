@@ -13,6 +13,7 @@ import (
 	abcitypes "github.com/cometbft/cometbft/abci/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
+	distrtypes "github.com/cosmos/cosmos-sdk/x/distribution/types"
 	minttypes "github.com/cosmos/cosmos-sdk/x/mint/types"
 	teststaking "github.com/cosmos/cosmos-sdk/x/staking/testutil"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
@@ -143,6 +144,66 @@ func TestRewardPoolAndGlobalIndex(t *testing.T) {
 			Index:    math.LegacyMustNewDecFromStr("1.0"),
 		},
 	}, globalIndices)
+}
+
+func TestUnallocatableRewardsFundCommunityPool(t *testing.T) {
+	testCases := []struct {
+		name          string
+		rewardWeight  math.LegacyDec
+		rewardDelay   time.Duration
+		noDelegations bool
+	}{
+		{name: "zero reward weight", rewardWeight: math.LegacyZeroDec()},
+		{name: "effective weight rounds to zero", rewardWeight: math.LegacySmallestDec()},
+		{name: "no eligible asset", rewardWeight: math.LegacyOneDec(), rewardDelay: time.Second},
+		{name: "no delegator shares", rewardWeight: math.LegacyOneDec(), noDelegations: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			app, ctx := createTestContext(t)
+			asset := types.NewAllianceAsset(AllianceDenom, tc.rewardWeight, math.LegacyZeroDec(), math.LegacyOneDec(), math.LegacyZeroDec(), ctx.BlockTime().Add(tc.rewardDelay))
+			asset.TotalTokens = math.NewInt(2)
+			asset.TotalValidatorShares = math.LegacyNewDec(2)
+			require.NoError(t, app.AllianceKeeper.SetAsset(ctx, asset))
+
+			delegations, err := app.StakingKeeper.GetAllDelegations(ctx)
+			require.NoError(t, err)
+			require.NotEmpty(t, delegations)
+			valAddr, err := sdk.ValAddressFromBech32(delegations[0].ValidatorAddress)
+			require.NoError(t, err)
+			val, err := app.AllianceKeeper.GetAllianceValidator(ctx, valAddr)
+			require.NoError(t, err)
+			if !tc.noDelegations {
+				shares := sdk.NewDecCoins(sdk.NewDecCoin(AllianceDenom, math.OneInt()))
+				val.AddShares(shares, shares)
+			}
+			priorReward := types.RewardHistory{Denom: "stake", Index: math.LegacyOneDec(), Alliance: AllianceDenom}
+			val.GlobalRewardHistory = []types.RewardHistory{priorReward}
+			require.NoError(t, app.AllianceKeeper.SetValidator(ctx, val))
+
+			rewards := sdk.NewCoins(sdk.NewInt64Coin("stake", 100))
+			require.NoError(t, app.BankKeeper.MintCoins(ctx, types.ModuleName, rewards))
+			from := app.AccountKeeper.GetModuleAddress(types.ModuleName)
+			allianceRewardsAddr := app.AccountKeeper.GetModuleAddress(types.RewardsPoolName)
+			distributionAddr := app.AccountKeeper.GetModuleAddress(distrtypes.ModuleName)
+			allianceRewardsBefore := app.BankKeeper.GetAllBalances(ctx, allianceRewardsAddr)
+			distributionBefore := app.BankKeeper.GetAllBalances(ctx, distributionAddr)
+			feePoolBefore, err := app.DistrKeeper.FeePool.Get(ctx)
+			require.NoError(t, err)
+
+			require.NoError(t, app.AllianceKeeper.AddAssetsToRewardPool(ctx, from, val, rewards))
+
+			feePoolAfter, err := app.DistrKeeper.FeePool.Get(ctx)
+			require.NoError(t, err)
+			require.Equal(t, feePoolBefore.CommunityPool.Add(sdk.NewDecCoinsFromCoins(rewards...)...), feePoolAfter.CommunityPool)
+			require.True(t, app.BankKeeper.GetBalance(ctx, from, "stake").IsZero())
+			require.Equal(t, allianceRewardsBefore, app.BankKeeper.GetAllBalances(ctx, allianceRewardsAddr))
+			require.Equal(t, distributionBefore.Add(rewards...), app.BankKeeper.GetAllBalances(ctx, distributionAddr))
+			updatedVal, err := app.AllianceKeeper.GetAllianceValidator(ctx, valAddr)
+			require.NoError(t, err)
+			require.Equal(t, []types.RewardHistory{priorReward}, updatedVal.GlobalRewardHistory)
+		})
+	}
 }
 
 func TestClaimRewards(t *testing.T) {
