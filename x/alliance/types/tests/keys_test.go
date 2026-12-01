@@ -13,12 +13,17 @@ import (
 func TestRedelegationKey(t *testing.T) {
 	delAddr, err := sdk.AccAddressFromHexUnsafe("aa")
 	require.NoError(t, err)
-	valAddr, err := sdk.ValAddressFromHex("bb")
+	srcValAddr, err := sdk.ValAddressFromHex("bb")
+	require.NoError(t, err)
+	dstValAddr, err := sdk.ValAddressFromHex("cc")
 	require.NoError(t, err)
 	completion := time.Now().UTC()
-	key := types.GetRedelegationKey(delAddr, "denom", valAddr, completion)
+	key := types.GetRedelegationKey(delAddr, "denom", srcValAddr, dstValAddr, completion)
+	require.NotEqual(t, key, types.GetRedelegationKey(delAddr, "denom", sdk.ValAddress{0xdd}, dstValAddr, completion))
 	parsedCompletion := types.ParseRedelegationKeyForCompletionTime(key)
 	require.Equal(t, completion, parsedCompletion)
+	prefix := types.GetRedelegationsKeyByDelegatorAndDenom(delAddr, "denom")
+	require.Equal(t, completion, types.ParseRedelegationPaginationKeyTime(key[len(prefix):]))
 }
 
 func TestRedelegationQueueKey(t *testing.T) {
@@ -33,7 +38,7 @@ func TestRedelegationIndex(t *testing.T) {
 	require.NoError(t, err)
 	srcValAddr, err := sdk.ValAddressFromHex("bb")
 	require.NoError(t, err)
-	dstValAddr, err := sdk.ValAddressFromHex("bb")
+	dstValAddr, err := sdk.ValAddressFromHex("cc")
 	require.NoError(t, err)
 	completion := time.Now().UTC()
 	denom := "token"
@@ -41,7 +46,7 @@ func TestRedelegationIndex(t *testing.T) {
 	parsedDelKey, parsedTime, err := types.ParseRedelegationIndexForRedelegationKey(indexKey)
 	require.NoError(t, err)
 	require.Equal(t, parsedTime, completion)
-	delKey := types.GetRedelegationKey(delAddr, denom, dstValAddr, completion)
+	delKey := types.GetRedelegationKey(delAddr, denom, srcValAddr, dstValAddr, completion)
 	require.Equal(t, parsedDelKey, delKey)
 }
 

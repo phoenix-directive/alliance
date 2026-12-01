@@ -38,12 +38,14 @@ var (
 	RewardWeightDecayQueueKey     = []byte{0x15}
 
 	DelegationKey        = []byte{0x21}
-	RedelegationKey      = []byte{0x22}
-	RedelegationQueueKey = []byte{0x23}
 	UndelegationQueueKey = []byte{0x24}
+	// The migration retires the previous redelegation keyspaces 0x22 and 0x23.
+	RedelegationKey      = []byte{0x25}
+	RedelegationQueueKey = []byte{0x26}
 
 	// Indexes for querying
-	RedelegationByValidatorIndexKey = []byte{0x31}
+	// The migration retires the previous redelegation index keyspace 0x31.
+	RedelegationByValidatorIndexKey = []byte{0x33}
 	// The full index looks like:
 	// 0x32 + valAddr + completionTime + denom + delAddr
 	// TODO: Simplify this index
@@ -81,9 +83,9 @@ func GetRedelegationsKey(delAddr sdk.AccAddress, denom string, dstValAddr sdk.Va
 	return append(GetRedelegationsKeyByDelegatorAndDenom(delAddr, denom), address.MustLengthPrefix(dstValAddr)...)
 }
 
-func GetRedelegationKey(delAddr sdk.AccAddress, denom string, dstValAddr sdk.ValAddress, completion time.Time) []byte {
-	bz := sdk.FormatTimeBytes(completion)
-	return append(GetRedelegationsKey(delAddr, denom, dstValAddr), bz...)
+func GetRedelegationKey(delAddr sdk.AccAddress, denom string, srcValAddr, dstValAddr sdk.ValAddress, completion time.Time) []byte {
+	key := append(GetRedelegationsKey(delAddr, denom, dstValAddr), address.MustLengthPrefix(srcValAddr)...)
+	return append(key, sdk.FormatTimeBytes(completion)...)
 }
 
 func GetRedelegationQueueKey(completion time.Time) []byte {
@@ -109,6 +111,7 @@ func ParseRedelegationIndexForRedelegationKey(key []byte) ([]byte, time.Time, er
 
 	srcValAddrLen := int(key[offset])
 	offset++
+	srcValAddrBytes := key[offset : offset+srcValAddrLen]
 	offset += srcValAddrLen
 
 	timeLen := int(key[offset])
@@ -133,6 +136,7 @@ func ParseRedelegationIndexForRedelegationKey(key []byte) ([]byte, time.Time, er
 	newKey := append(RedelegationKey, address.MustLengthPrefix(delAddrBytes)...) //nolint:gocritic // we intend to append this way
 	newKey = append(newKey, address.MustLengthPrefix(denomBytes)...)
 	newKey = append(newKey, address.MustLengthPrefix(dstValAddrBytes)...)
+	newKey = append(newKey, address.MustLengthPrefix(srcValAddrBytes)...)
 	newKey = append(newKey, timeBytes...)
 	completionTime, err := sdk.ParseTimeBytes(timeBytes)
 	return newKey, completionTime, err
@@ -214,18 +218,9 @@ func CreateDenomAddressPrefix(denom string) []byte {
 	return key
 }
 
-// ParseRedelegationKeyForCompletionTime key is in the format of RedelegationKey|delegator|denom|destination|timestamp
+// ParseRedelegationKeyForCompletionTime reads the time suffix after the destination and source.
 func ParseRedelegationKeyForCompletionTime(key []byte) time.Time {
-	offset := len(RedelegationKey)
-	offset += int(key[offset]) + 1
-	offset += int(key[offset]) + 1
-	offset += int(key[offset]) + 1
-	b := key[offset:]
-	t, err := sdk.ParseTimeBytes(b)
-	if err != nil {
-		panic(err)
-	}
-	return t
+	return ParseRedelegationPaginationKeyTime(key)
 }
 
 func ParseRedelegationPaginationKeyTime(key []byte) time.Time {
