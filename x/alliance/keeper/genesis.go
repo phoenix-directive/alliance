@@ -46,9 +46,6 @@ func (k Keeper) InitGenesis(ctx sdk.Context, g *types.GenesisState) []abci.Valid
 		if err := k.addRedelegation(ctx, delAddr, srcValAddr, dstValAddr, redelegationState.Redelegation.Balance, redelegationState.CompletionTime); err != nil {
 			panic(err)
 		}
-		if err := k.queueRedelegation(ctx, delAddr, srcValAddr, dstValAddr, redelegationState.Redelegation.Balance, redelegationState.CompletionTime); err != nil {
-			panic(err)
-		}
 	}
 
 	for _, undelegationState := range g.Undelegations {

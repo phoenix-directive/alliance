@@ -138,7 +138,7 @@ func (a AppModule) RegisterServices(cfg module.Configurator) {
 	if err != nil {
 		panic(fmt.Sprintf("failed to migrate x/alliance from version 4 to 5: %v", err))
 	}
-	err = cfg.RegisterMigration(types.ModuleName, 5, migrationsv6.Migrate(a.stakingKeeper, a.bankKeeper))
+	err = cfg.RegisterMigration(types.ModuleName, 5, migrationsv6.Migrate(a.keeper.StoreService(), a.stakingKeeper, a.bankKeeper))
 	if err != nil {
 		panic(fmt.Sprintf("failed to migrate x/alliance from version 5 to 6: %v", err))
 	}
