@@ -1,66 +1,85 @@
 package v6
 
 import (
+	"bytes"
+	"fmt"
+
+	storetypes "cosmossdk.io/core/store"
 	"cosmossdk.io/math"
+	kvtypes "cosmossdk.io/store/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 
 	"github.com/terra-money/alliance/x/alliance/types"
 )
 
-func Migrate(sk types.StakingKeeper, bk types.BankKeeper) func(ctx sdk.Context) error {
+// Migrate reconciles the staking pools and clears pending v5 redelegations.
+// Clearing those records ends their slash exposure and transitive redelegation locks.
+func Migrate(storeService storetypes.KVStoreService, sk types.StakingKeeper, bk types.BankKeeper) func(ctx sdk.Context) error {
 	return func(ctx sdk.Context) error {
-		bondedValidatorTokens, err := bondedValidatorTokens(ctx, sk)
-		if err != nil {
-			return err
+		cacheCtx, write := ctx.CacheContext()
+		store := storeService.OpenKVStore(cacheCtx)
+		for _, prefix := range []byte{0x22, 0x23, 0x31} {
+			if err := clearPrefix(store, []byte{prefix}); err != nil {
+				return fmt.Errorf("clear legacy redelegations at prefix 0x%02x: %w", prefix, err)
+			}
 		}
-
-		bondedPoolTokens, err := sk.TotalBondedTokens(ctx)
-		if err != nil {
-			return err
+		if err := reconcileBondedPool(cacheCtx, sk, bk); err != nil {
+			return fmt.Errorf("reconcile staking pools: %w", err)
 		}
-
-		if bondedValidatorTokens.Equal(bondedPoolTokens) {
-			return nil
-		}
-
-		bondDenom, err := sk.BondDenom(ctx)
-		if err != nil {
-			return err
-		}
-
-		if bondedValidatorTokens.GT(bondedPoolTokens) {
-			diff := bondedValidatorTokens.Sub(bondedPoolTokens)
-			return bk.SendCoinsFromModuleToModule(
-				ctx,
-				stakingtypes.NotBondedPoolName,
-				stakingtypes.BondedPoolName,
-				sdk.NewCoins(sdk.NewCoin(bondDenom, diff)),
-			)
-		}
-
-		diff := bondedPoolTokens.Sub(bondedValidatorTokens)
-		return bk.SendCoinsFromModuleToModule(
-			ctx,
-			stakingtypes.BondedPoolName,
-			stakingtypes.NotBondedPoolName,
-			sdk.NewCoins(sdk.NewCoin(bondDenom, diff)),
-		)
+		write()
+		return nil
 	}
 }
 
-func bondedValidatorTokens(ctx sdk.Context, sk types.StakingKeeper) (math.Int, error) {
+func reconcileBondedPool(ctx sdk.Context, sk types.StakingKeeper, bk types.BankKeeper) error {
 	validators, err := sk.GetAllValidators(ctx)
 	if err != nil {
-		return math.Int{}, err
+		return err
 	}
-
-	total := math.ZeroInt()
+	bondedValidatorTokens := math.ZeroInt()
 	for _, validator := range validators {
 		if validator.IsBonded() {
-			total = total.Add(validator.Tokens)
+			bondedValidatorTokens = bondedValidatorTokens.Add(validator.Tokens)
 		}
 	}
 
-	return total, nil
+	bondedPoolTokens, err := sk.TotalBondedTokens(ctx)
+	if err != nil {
+		return err
+	}
+	difference := bondedValidatorTokens.Sub(bondedPoolTokens)
+	if difference.IsZero() {
+		return nil
+	}
+
+	bondDenom, err := sk.BondDenom(ctx)
+	if err != nil {
+		return err
+	}
+	from, to := stakingtypes.NotBondedPoolName, stakingtypes.BondedPoolName
+	if difference.IsNegative() {
+		from, to = to, from
+	}
+	return bk.SendCoinsFromModuleToModule(ctx, from, to, sdk.NewCoins(sdk.NewCoin(bondDenom, difference.Abs())))
+}
+
+func clearPrefix(store storetypes.KVStore, prefix []byte) error {
+	iter, err := store.Iterator(prefix, kvtypes.PrefixEndBytes(prefix))
+	if err != nil {
+		return err
+	}
+	var keys [][]byte
+	for ; iter.Valid(); iter.Next() {
+		keys = append(keys, bytes.Clone(iter.Key()))
+	}
+	if err := iter.Close(); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := store.Delete(key); err != nil {
+			return err
+		}
+	}
+	return nil
 }

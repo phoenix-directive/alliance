@@ -372,7 +372,7 @@ func (k Keeper) DeleteRedelegation(ctx context.Context, redel types.Redelegation
 		return err
 	}
 	store := k.storeService.OpenKVStore(ctx)
-	key := types.GetRedelegationKey(delAddr, redel.Balance.Denom, dstValAddr, completion)
+	key := types.GetRedelegationKey(delAddr, redel.Balance.Denom, srcValAddr, dstValAddr, completion)
 	err = store.Delete(key)
 	if err != nil {
 		return err
@@ -503,10 +503,13 @@ func (k Keeper) ValidateDelegatedAmount(delegation types.Delegation, coin sdk.Co
 // addRedelegation adds a redelegation entry to be used to prevent premature re-delegations
 func (k Keeper) addRedelegation(ctx context.Context, delAddr sdk.AccAddress, srcVal sdk.ValAddress, dstVal sdk.ValAddress, coin sdk.Coin, completionTime time.Time) (err error) {
 	store := k.storeService.OpenKVStore(ctx)
-	key := types.GetRedelegationKey(delAddr, coin.Denom, dstVal, completionTime)
+	key := types.GetRedelegationKey(delAddr, coin.Denom, srcVal, dstVal, completionTime)
 	b, err := store.Get(key)
+	if err != nil {
+		return err
+	}
 	var redelegation types.Redelegation
-	if b == nil || err != nil {
+	if b == nil {
 		redelegation = types.Redelegation{
 			DelegatorAddress:    delAddr.String(),
 			SrcValidatorAddress: srcVal.String(),
